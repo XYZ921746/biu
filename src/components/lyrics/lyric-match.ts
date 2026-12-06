@@ -498,6 +498,9 @@ function diceCoefficient(a: string, b: string) {
  */
 const TITLE_SPLIT_PATTERN = /\s+[-–—|｜/／]\s+/;
 
+/** 标题末尾的参与者标注：`歌名 feat. 歌手` / `歌名 prod. 制作人` */
+const CREDIT_SUFFIX_PATTERN = /\s+(?:feat\.?|ft\.?|prod\.?)\s+[\p{L}\p{N}].*$/iu;
+
 /** priority 1 的括号（《》〈〉「」『』）是正式歌名引用 */
 const FORMAL_BRACKET_PRIORITY = 1;
 
@@ -527,6 +530,11 @@ function getTitleVariants(title?: string, artist?: string): string[] {
 
       variants.add(normalized);
     }
+
+    // `千本桜 feat. 初音ミク` 去掉参与者标注后才是平台收录的歌名。
+    // 短歌名（3 个汉字）对上长标题时会被占比门槛拦掉，所以写法侧也要剥一次。
+    const withoutCredit = normalizeText(outside.replace(CREDIT_SUFFIX_PATTERN, ""));
+    if (withoutCredit.length >= MIN_TITLE_VARIANT_LENGTH) variants.add(withoutCredit);
   }
 
   // 正式别名括号的内容就是歌名本身，始终参与比较

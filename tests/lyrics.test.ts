@@ -347,6 +347,30 @@ describe("候选排序与时长选择", () => {
     expect(scored[0].candidate.id).toBe(1);
   });
 
+  test("短歌名 + feat. 长标注仍能命中", () => {
+    // 千本桜(3 字) 对 千本桜feat初音ミク(10 字) 时，占比不足 1/3，
+    // 需要先剥离 feat. 标注再比较，否则会被相似度门槛挡掉
+    const scored = rankCandidates([candidate({ id: 1, name: "千本桜", duration: 252.5 })], {
+      artist: "黒うさP",
+      duration: 252.5,
+      title: "【本家投稿】千本桜 feat. 初音ミク",
+    });
+
+    expect(scored).toHaveLength(1);
+    expect(scored[0].candidate.id).toBe(1);
+  });
+
+  test("剥离 feat. 标注不会放过短英文词", () => {
+    // 反向确认：提取歌名写法不能把 HAPPY SABUN 变成 Happy 的命中依据
+    const scored = rankCandidates([candidate({ id: 1, name: "Happy", duration: 75.6 })], {
+      artist: "ゆーり(Yuri)",
+      duration: 170,
+      title: "【官方MV】ゆーり(Yuri) - ウレシイ差分（HAPPY SABUN）",
+    });
+
+    expect(scored).toHaveLength(0);
+  });
+
   test("连字符歌名生成纯主歌名兜底查询", () => {
     expect(buildSearchQueries("力量 - 王力宏", "")).toContainEqual({ query: "力量", type: "main" });
     expect(buildSearchQueries("戏子浪花（抖音版）- 李章辉", "")).toContainEqual({ query: "戏子浪花", type: "main" });
