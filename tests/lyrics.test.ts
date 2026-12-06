@@ -211,17 +211,17 @@ describe("候选排序与时长选择", () => {
     expect(ordered[0].candidate.id).toBe(2);
   });
 
-  test("全部已知时长都相差过大时先尝试无时长候选", () => {
+  test("全部已知时长都相差过大时只保留无时长候选", () => {
     const catalog = [
       candidate({ id: 1, name: "歌姬失格", duration: 500 }),
       candidate({ id: 2, name: "歌姬失格", duration: 100 }),
       candidate({ id: 3, name: "歌姬失格", duration: undefined }),
     ];
     const scored = rankCandidates(catalog, { duration: 301, title: "歌姬失格" });
-    expect(orderCandidates(scored, 301).map(item => item.candidate.id)).toEqual([3, 1, 2]);
+    expect(orderCandidates(scored, 301).map(item => item.candidate.id)).toEqual([3]);
   });
 
-  test("无时长候选优先于时长差过大的候选", () => {
+  test("无时长候选优先于时长差超过上限的候选", () => {
     const catalog = [
       candidate({ id: 1, name: "歌姬失格", duration: undefined }),
       candidate({ id: 2, name: "歌姬失格", duration: 500 }),
@@ -229,7 +229,7 @@ describe("候选排序与时长选择", () => {
     const scored = rankCandidates(catalog, { duration: 301, title: "歌姬失格" });
     const ordered = orderCandidates(scored, 301);
 
-    expect(ordered[0].candidate.id).toBe(1);
+    expect(ordered.map(item => item.candidate.id)).toEqual([1]);
   });
 
   test("LrcLib 缺少 id 时按歌名/歌手/时长去重，不误合并", () => {
@@ -276,15 +276,27 @@ describe("候选排序与时长选择", () => {
     expect(ordered.map(item => item.candidate.id)).toEqual([2, 1]);
   });
 
-  test("时长差超过 30 秒的候选基本排除", () => {
+  test("时长差超过 15 秒的候选被排除", () => {
     const catalog = [
       candidate({ id: 1, name: "歌姬失格", duration: 100 }),
       candidate({ id: 2, name: "歌姬失格", duration: 280 }),
+      candidate({ id: 3, name: "歌姬失格", duration: 310 }),
     ];
     const scored = rankCandidates(catalog, { duration: 301, title: "歌姬失格" });
     const ordered = orderCandidates(scored, 301);
 
-    expect(ordered[0].candidate.id).toBe(2);
+    expect(ordered.map(item => item.candidate.id)).toEqual([3]);
+  });
+
+  test("15 秒以内的候选保留，按最接近时长优先", () => {
+    const catalog = [
+      candidate({ id: 1, name: "歌姬失格", duration: 288 }),
+      candidate({ id: 2, name: "歌姬失格", duration: 301 }),
+    ];
+    const scored = rankCandidates(catalog, { duration: 301, title: "歌姬失格" });
+    const ordered = orderCandidates(scored, 301);
+
+    expect(ordered.map(item => item.candidate.id)).toEqual([2, 1]);
   });
 
   test("标签名候选不能因为命中标签就被当作歌名命中", () => {
@@ -355,6 +367,98 @@ describe("候选排序与时长选择", () => {
     const ordered = orderCandidates(scored, 189);
 
     expect(ordered[0].candidate.id).toBe(1);
+  });
+
+  test("比较歌名时忽略方括号演唱者与圆括号译名", () => {
+    // 【GUMI】是演唱者、（便携化妆镜）是中文译名，都不该稀释歌名本体
+    const scored = rankCandidates(
+      [candidate({ id: 1, name: "コンパクトミラー", artists: ["kiwano"], duration: 201 })],
+      { artist: "GUMI", duration: 200, title: "【GUMI】コンパクトミラ（便携化妆镜）" },
+    );
+
+    expect(scored).toHaveLength(1);
+    expect(scored[0].nameSimilarity).toBeGreaterThan(0.9);
+  });
+
+  test("「歌手 - 歌名」里的歌名部分单独参与比较", () => {
+    const scored = rankCandidates(
+      [candidate({ id: 1, name: "ウレシイ差分", artists: ["ゆーり(Yuri)"], duration: 169.5 })],
+      {
+        artist: "ゆーり(Yuri)",
+        duration: 170,
+        title: "【官方MV】ゆーり(Yuri) - ウレシイ差分（HAPPY SABUN）",
+      },
+    );
+
+    expect(scored).toHaveLength(1);
+    expect(scored[0].artistMatch).toBe(true);
+  });
+
+  test("短英文词不能靠长标题里的子串拿到命中分", () => {
+    const scored = rankCandidates([candidate({ id: 1, name: "Happy", duration: 75.6 })], {
+      artist: "ゆーり(Yuri)",
+      duration: 170,
+      title: "【官方MV】ゆーり(Yuri) - ウレシイ差分（HAPPY SABUN）",
+    });
+
+    expect(scored).toHaveLength(0);
+  });
+
+  test("单字歌名不能被长度过滤掉", () => {
+    for (const title of ["【MV】Ado - 唱", "【MV】唱", "唱"]) {
+      const scored = rankCandidates([candidate({ id: 1, name: "唱", artists: ["Ado"] })], {
+        artist: "Ado",
+        duration: 200,
+        title,
+      });
+
+      expect(scored, title).toHaveLength(1);
+    }
+  });
+
+  test("歌手名本身不能当成歌名参与比较", () => {
+    const scored = rankCandidates(
+      [candidate({ id: 1, name: "唱", artists: ["Ado"] }), candidate({ id: 2, name: "Ado", artists: ["某人"] })],
+      { artist: "Ado", duration: 200, title: "【MV】Ado - 唱" },
+    );
+
+    expect(scored[0].candidate.name).toBe("唱");
+  });
+
+  test("圆括号里的英文原名可作为别名，但需要歌手对得上", () => {
+    const title = "【原创】晴天 (Sunny Day)";
+
+    const withArtist = rankCandidates([candidate({ id: 1, name: "Sunny Day", artists: ["某人"] })], {
+      artist: "某人",
+      duration: 200,
+      title,
+    });
+    expect(withArtist).toHaveLength(1);
+
+    // 歌手对不上时，不能靠括号里的译名/原名拿满分（避免 AI 翻唱版抢走原曲）
+    const withoutArtist = rankCandidates([candidate({ id: 1, name: "【AI爱莉】便携化妆镜" })], {
+      artist: "GUMI",
+      duration: 200,
+      title: "【GUMI】コンパクトミラ（便携化妆镜）",
+    });
+    expect(withoutArtist).toHaveLength(0);
+  });
+
+  test("拉丁标签按整词匹配，单词歌名不会被 feat/prod/live/cover 子串误判", () => {
+    for (const title of ["【本家投稿】Feather", "【本家投稿】Producer", "【本家投稿】Prodigy"]) {
+      expect(buildSearchQueries(title, "UP主").filter(query => query.type !== "original")).not.toHaveLength(0);
+    }
+
+    expect(getMatchedTags("【本家投稿】Alive")).not.toContain("live");
+    expect(getMatchedTags("【本家投稿】Recover")).not.toContain("cover");
+    expect(getMatchedTags("【本家投稿】Demons")).not.toContain("demo");
+    expect(getMatchedTags("【本家投稿】Undercover")).not.toContain("cover");
+  });
+
+  test("拉丁标签仍能命中真正的独立标签", () => {
+    expect(getMatchedTags("歌姬失格【Hi-res】[MV]")).toEqual(expect.arrayContaining(["hi-res", "mv"]));
+    expect(getMatchedTags("歌姬失格 4K 高清")).toEqual(expect.arrayContaining(["4k", "高清"]));
+    expect(buildSearchQueries("歌姬失格（Live版）", "歌手").some(query => query.type === "unbracketed")).toBe(true);
   });
 });
 

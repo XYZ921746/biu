@@ -38,6 +38,8 @@ export interface ScoredCandidate {
   candidate: LyricsCandidate;
   coreName: string;
   durationDiff?: number;
+  /** 用完整核心名算的相似度，仅用于同分时的二级排序 */
+  fullNameSimilarity: number;
   nameSimilarity: number;
   queryPriority: number;
   sourcePriority: number;
@@ -180,6 +182,60 @@ function normalizeText(value?: string) {
     .replace(/[线裡裏麪麵鬍鬚須牀峯]/g, char => GLYPH_ALIASES[char] ?? char);
 }
 
+/** 保留分隔符的归一化，用于判断拉丁标签的词边界 */
+function normalizeTagText(value?: string) {
+  return (value ?? "")
+    .replace(/[\uFF01-\uFF5E]/g, char => String.fromCharCode(char.charCodeAt(0) - 0xfee0))
+    .replace(/\u3000/g, " ")
+    .toLowerCase();
+}
+
+/**
+ * 这些短拉丁词常作为子串出现在无关英文单词里，必须整词匹配：
+ * feat -> feather / feature，prod -> producer / prodigy，
+ * live -> alive / deliver，cover -> recover / undercover，demo -> demons，dj -> adjust。
+ * 其余标签（4k / 60fps / hi-res / remaster ...）保持子串匹配，
+ * 否则 4K60FPS、Hi-Res Audio、Remastered 这类连写标签会漏判。
+ * 中日韩标签天然没有词边界，不在此表内，仍按子串匹配。
+ */
+const WORD_BOUNDARY_PATTERNS: Record<string, string> = {
+  "8d": "8d",
+  cover: "cover",
+  demo: "demo",
+  dj: "dj",
+  feat: "feat(?:uring)?",
+  live: "live",
+  prod: "prod",
+};
+
+/** 用 Set 判断是否走词边界分支，避免 `in` 命中对象原型链上的键 */
+const WORD_BOUNDARY_TAG_SET = new Set(Object.keys(WORD_BOUNDARY_PATTERNS));
+
+const WORD_BOUNDARY_REGEXPS = new Map<string, RegExp>();
+
+function getWordBoundaryRegexp(normalizedTag: string) {
+  const cached = WORD_BOUNDARY_REGEXPS.get(normalizedTag);
+  if (cached) return cached;
+
+  const regexp = new RegExp(`(?<![a-z0-9])${WORD_BOUNDARY_PATTERNS[normalizedTag]}(?![a-z0-9])`);
+  WORD_BOUNDARY_REGEXPS.set(normalizedTag, regexp);
+
+  return regexp;
+}
+
+/**
+ * 判断一段文字里是否出现某个标签。
+ * 中日韩标签没有词边界概念，按子串匹配；
+ * 少数易混的短拉丁词按整词匹配，避免 live 命中 alive、prod 命中 producer。
+ */
+function containsTag(content: string | undefined, tag: string) {
+  const normalizedTag = normalizeText(tag);
+  if (!normalizedTag) return false;
+  if (!WORD_BOUNDARY_TAG_SET.has(normalizedTag)) return normalizeText(content).includes(normalizedTag);
+
+  return getWordBoundaryRegexp(normalizedTag).test(normalizeTagText(content));
+}
+
 function parseBracketSegments(title: string): BracketSegment[] {
   return [...title.matchAll(BRACKET_PATTERN)]
     .map(match => {
@@ -223,10 +279,7 @@ function isFilterableTagContent(content?: string) {
   if (!normalized) return false;
   if (FILTERABLE_TAG_SET.has(normalized)) return true;
 
-  return FILTERABLE_TAGS.some(tag => {
-    const normalizedTag = normalizeText(tag);
-    return normalizedTag.length >= 2 && normalized.includes(normalizedTag);
-  });
+  return FILTERABLE_TAGS.some(tag => containsTag(content, tag));
 }
 
 function isVersionWordContent(content?: string) {
@@ -234,20 +287,12 @@ function isVersionWordContent(content?: string) {
   if (!normalized) return false;
   if (VERSION_WORD_SET.has(normalized)) return true;
 
-  return VERSION_WORDS.some(word => {
-    const normalizedWord = normalizeText(word);
-    return normalizedWord.length >= 2 && normalized.includes(normalizedWord);
-  });
+  return VERSION_WORDS.some(word => containsTag(content, word));
 }
 
 /** 标题中命中的可过滤标签，用于日志 */
 export function getMatchedTags(title: string) {
-  const normalized = normalizeText(title);
-
-  return FILTERABLE_TAGS.filter(tag => {
-    const normalizedTag = normalizeText(tag);
-    return normalizedTag.length >= 2 && normalized.includes(normalizedTag);
-  });
+  return FILTERABLE_TAGS.filter(tag => containsTag(title, tag));
 }
 
 /** 只删除末尾的独立标签段，例如 "歌名 4K 高清" -> "歌名" */
@@ -440,6 +485,72 @@ function diceCoefficient(a: string, b: string) {
   return (2 * intersection) / (aBigrams.size + bBigrams.size);
 }
 
+/**
+ * 比较用的歌名候选写法：
+ * - 括号外的正文（`【GUMI】コンパクトミラ（便携化妆镜）` → `コンパクトミラ`）
+ * - "歌手 - 歌名" 用分隔符切开后、且不是歌手名的那几段（`ゆーり - ウレシイ差分` → `ウレシイ差分`）
+ * - 正式别名括号的内容（`《歌姬失格》` → `歌姬失格`）
+ * 正文为空时，退而使用所有括号内容。
+ *
+ * 【】[] 里通常是演唱者/UP 主/标签，（）里常是中文译名或 feat. 名，
+ * 这些只当补充信息，不能作为独立写法 —— 否则「Happy」能靠 HAPPY SABUN 的子串拿到高分，
+ * 「【AI爱莉】便携化妆镜」也能靠中文译名拿到满分。
+ */
+const TITLE_SPLIT_PATTERN = /\s+[-–—|｜/／]\s+/;
+
+/** priority 1 的括号（《》〈〉「」『』）是正式歌名引用 */
+const FORMAL_BRACKET_PRIORITY = 1;
+
+/** 单字歌名（如 Ado 的《唱》）必须保留，不能因为长度被丢掉 */
+const MIN_TITLE_VARIANT_LENGTH = 1;
+
+/** 正文写法达到这个分数后，不再用括号里的译名/原名参与比较 */
+const SECONDARY_VARIANT_SKIP_THRESHOLD = 0.8;
+
+function getTitleVariants(title?: string, artist?: string): string[] {
+  const raw = title?.trim();
+  if (!raw) return [];
+
+  const segments = parseBracketSegments(raw);
+  const outside = removeBracketSegments(raw, segments);
+  const outsideNormalized = normalizeText(outside);
+  const variants = new Set<string>();
+  const artistNormalized = normalizeText(artist);
+
+  if (outsideNormalized.length >= MIN_TITLE_VARIANT_LENGTH) {
+    variants.add(outsideNormalized);
+    for (const part of outside.split(TITLE_SPLIT_PATTERN)) {
+      const normalized = normalizeText(part);
+      if (normalized.length < MIN_TITLE_VARIANT_LENGTH) continue;
+      // "歌手 - 歌名" 里的歌手段不能当成歌名，否则歌手同名歌曲会拿满分
+      if (artistNormalized && normalized === artistNormalized) continue;
+
+      variants.add(normalized);
+    }
+  }
+
+  // 正式别名括号的内容就是歌名本身，始终参与比较
+  for (const segment of segments) {
+    if (segment.priority !== FORMAL_BRACKET_PRIORITY) continue;
+    if (!isMeaningfulBracketContent(segment.content)) continue;
+
+    const normalized = normalizeText(segment.content);
+    if (normalized.length >= MIN_TITLE_VARIANT_LENGTH) variants.add(normalized);
+  }
+
+  // 正文为空时，其余括号内容也作为歌名（如《4K》、【MV】这类整首标题都在括号里的情况）
+  if (!variants.size) {
+    for (const segment of segments) {
+      if (!isMeaningfulBracketContent(segment.content)) continue;
+
+      const normalized = normalizeText(segment.content);
+      if (normalized.length >= MIN_TITLE_VARIANT_LENGTH) variants.add(normalized);
+    }
+  }
+
+  return [...variants];
+}
+
 /** 歌名相似度：完全相等 1；包含关系 0.8~1；其他用 bigram Dice */
 function nameSimilarity(a: string, b: string) {
   if (!a || !b) return 0;
@@ -448,21 +559,78 @@ function nameSimilarity(a: string, b: string) {
   const shorter = a.length <= b.length ? a : b;
   const longer = a.length <= b.length ? b : a;
 
-  if (shorter.length >= 2 && longer.includes(shorter)) {
+  // 短串至少要占长串三分之一，否则 "Happy" 这种短词出现在长标题里就能白拿 0.8 分
+  if (shorter.length >= 2 && longer.includes(shorter) && shorter.length * 3 >= longer.length) {
     return 0.8 + 0.2 * (shorter.length / longer.length);
   }
 
   return diceCoefficient(a, b);
 }
 
+/**
+ * 次优先写法：圆括号里的原名/译名（`晴天 (Sunny Day)` 的 `Sunny Day`）。
+ * 平台常用英文名收录同一首歌，所以它要参与比较；
+ * 但它单独作为主写法会引入误判（「Happy」靠 HAPPY SABUN 拿分），
+ * 因此只在正文写法都没对上、且括号内容与候选名精确相等时才使用。
+ */
+function getSecondaryTitleVariants(title?: string, artist?: string): string[] {
+  const raw = title?.trim();
+  if (!raw) return [];
+
+  const artistNormalized = normalizeText(artist);
+
+  return (
+    parseBracketSegments(raw)
+      .filter(segment => segment.priority !== FORMAL_BRACKET_PRIORITY)
+      .filter(segment => isMeaningfulBracketContent(segment.content))
+      .filter(segment => !isFilterableTagContent(segment.content))
+      .filter(segment => !isVersionWordContent(segment.content))
+      .map(segment => normalizeText(segment.content))
+      .filter(normalized => normalized.length >= MIN_TITLE_VARIANT_LENGTH)
+      // 括号里是歌手名时不能当歌名，否则同名于歌手的歌曲会拿满分
+      .filter(normalized => !artistNormalized || normalized !== artistNormalized)
+  );
+}
+
+/**
+ * 次优先写法只接受精确相等：别名/译名是同一首歌的另一个完整名字，不是它的片段。
+ * allowSecondary 为 false（候选歌手对不上）时不启用次优先，
+ * 避免「【AI爱莉】便携化妆镜」这类翻唱候选靠括号里的中文译名拿满分。
+ */
+function titleSimilarity(
+  title: string | undefined,
+  candidateName: string | undefined,
+  artist?: string,
+  options: { allowSecondary?: boolean } = {},
+) {
+  const titleVariants = getTitleVariants(title, artist);
+  const candidateVariants = getTitleVariants(candidateName);
+  if (!titleVariants.length || !candidateVariants.length) return 0;
+
+  let best = 0;
+  for (const a of titleVariants) {
+    for (const b of candidateVariants) best = Math.max(best, nameSimilarity(a, b));
+  }
+
+  // 正文写法已经命中，或不允许次优先时，直接用正文分数
+  if (best >= SECONDARY_VARIANT_SKIP_THRESHOLD || !options.allowSecondary) return best;
+
+  const candidateSet = new Set(candidateVariants);
+  for (const variant of getSecondaryTitleVariants(title, artist)) {
+    // 必须精确相等：「晴天 (Sunny Day)」→ Sunny Day 成立，
+    // 「ウレシイ差分（HAPPY SABUN）」→ Happy 不成立
+    if (candidateSet.has(variant)) return 1;
+  }
+
+  return best;
+}
+
 function extractVersionTags(title?: string) {
-  const normalized = normalizeText(title);
   const tags = new Set<string>();
-  if (!normalized) return tags;
+  if (!normalizeText(title)) return tags;
 
   VERSION_WORDS.forEach(word => {
-    const normalizedWord = normalizeText(word);
-    if (normalizedWord && normalized.includes(normalizedWord)) tags.add(normalizedWord);
+    if (containsTag(title, word)) tags.add(normalizeText(word));
   });
 
   return tags;
@@ -499,12 +667,18 @@ function getDurationDiff(candidateDuration?: number, targetDuration?: number) {
 function scoreCandidate(candidate: LyricsCandidate, hints: LyricsMatchHints): ScoredCandidate {
   const coreName = extractCoreTitle(candidate.name);
 
+  const artistMatch = artistMatches(hints.artist, candidate.artists);
+
   return {
-    artistMatch: artistMatches(hints.artist, candidate.artists),
+    artistMatch,
     candidate,
     coreName,
     durationDiff: getDurationDiff(candidate.duration, hints.duration),
-    nameSimilarity: nameSimilarity(extractCoreTitle(hints.title), coreName),
+    // 主分：标题各写法与候选各写法的最优相似度；
+    // 副分：完整核心名相似度，用于同分时区分「正式别名」这类更贴合的候选。
+    fullNameSimilarity: nameSimilarity(extractCoreTitle(hints.title), coreName),
+    // 别名/译名兜底只在歌手对得上时启用，避免翻唱版抢走原曲歌词
+    nameSimilarity: titleSimilarity(hints.title, candidate.name, hints.artist, { allowSecondary: artistMatch }),
     queryPriority: QUERY_PRIORITY[candidate.queryType],
     sourcePriority: SOURCE_PRIORITY[candidate.source],
     versionMatch: versionsMatch(extractVersionTags(hints.title), extractVersionTags(candidate.name)),
@@ -514,6 +688,7 @@ function scoreCandidate(candidate: LyricsCandidate, hints: LyricsMatchHints): Sc
 function compareScored(a: ScoredCandidate, b: ScoredCandidate) {
   return (
     b.nameSimilarity - a.nameSimilarity ||
+    b.fullNameSimilarity - a.fullNameSimilarity ||
     Number(b.artistMatch) - Number(a.artistMatch) ||
     Number(b.versionMatch) - Number(a.versionMatch) ||
     b.queryPriority - a.queryPriority ||
@@ -557,6 +732,7 @@ export function rankCandidates(candidates: LyricsCandidate[], hints: LyricsMatch
 function compareBySelection(a: ScoredCandidate, b: ScoredCandidate) {
   return (
     b.nameSimilarity - a.nameSimilarity ||
+    b.fullNameSimilarity - a.fullNameSimilarity ||
     Number(b.artistMatch) - Number(a.artistMatch) ||
     Number(b.versionMatch) - Number(a.versionMatch) ||
     b.queryPriority - a.queryPriority ||
@@ -565,9 +741,13 @@ function compareBySelection(a: ScoredCandidate, b: ScoredCandidate) {
   );
 }
 
+/** 时长差上限：超过这个值的候选视为不同版本/不同歌曲，不参与选择 */
+const MAX_DURATION_DIFF = 15;
+
 /**
  * 歌名相似度 Top5 -> 时长差排序。
- * 时长差在 2 秒内的候选视为同档优先；短歌容差 2 秒，长歌 10 秒，超过 30 秒排除。
+ * 时长差在 2 秒内的候选视为同档优先；短歌容差 2 秒，长歌 10 秒。
+ * 时长差超过 15 秒的候选直接排除，不再作为兜底候选。
  */
 export function orderCandidates(scored: ScoredCandidate[], targetDuration?: number) {
   const pool = scored.slice(0, 5);
@@ -578,10 +758,9 @@ export function orderCandidates(scored: ScoredCandidate[], targetDuration?: numb
   if (!withDuration.length) return pool;
 
   const tolerance = targetDuration >= 300 ? 10 : 2;
-  const valid = withDuration.filter(item => (item.durationDiff as number) <= 30);
-  if (!valid.length) {
-    return [...pool.filter(item => item.durationDiff === undefined), ...withDuration];
-  }
+  const valid = withDuration.filter(item => (item.durationDiff as number) <= MAX_DURATION_DIFF);
+  // 带时长的候选全都不合格时，只剩「时长未知」的候选可试；未知不等于错误
+  if (!valid.length) return pool.filter(item => item.durationDiff === undefined);
 
   const withinTolerance = valid.filter(item => (item.durationDiff as number) <= tolerance);
   const durationPool = withinTolerance.length ? withinTolerance : valid;
@@ -589,15 +768,14 @@ export function orderCandidates(scored: ScoredCandidate[], targetDuration?: numb
   const near = durationPool.filter(item => (item.durationDiff as number) <= minDiff + 2);
   const nearSet = new Set(near);
 
-  // 有时长且在 30 秒内的候选优先尝试；无时长候选放在它们之后，
+  // 有时长且在 15 秒内的候选优先尝试；无时长候选放在它们之后，
   // 只有所有有时长候选都不可用时才尝试无时长候选。
   const remainingValid = valid
     .filter(item => !nearSet.has(item))
     .toSorted((a, b) => (a.durationDiff as number) - (b.durationDiff as number) || compareBySelection(a, b));
   const noDuration = pool.filter(item => item.durationDiff === undefined);
-  const invalidTimed = pool.filter(item => item.durationDiff !== undefined && (item.durationDiff as number) > 30);
 
-  return [...near.toSorted(compareBySelection), ...remainingValid, ...noDuration, ...invalidTimed];
+  return [...near.toSorted(compareBySelection), ...remainingValid, ...noDuration];
 }
 
 function getCandidateKey(candidate: LyricsCandidate) {
