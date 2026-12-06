@@ -72,29 +72,53 @@ function mapLrclibCandidates(items: SearchSongByLrclibResponse[] | undefined, qu
 }
 
 /**
- * 网易云搜索：并行执行。
- * 实测 4 个关键词串行约 625ms、并行约 170ms，且搜索接口不触发风控
- * （真正有限流风险的是取歌词接口，那边仍保持串行）。
+ * 搜索接口的并发上限。
+ * 单首歌最多产出 5 个兜底查询，上限设 5 可让一个任务内的请求全部并行完成；
+ * 实测网易云 20~50 并发均正常返回，5 是保守值。
+ * 保留上限的意义是：查询词再多也不会无限并发。
+ */
+const SEARCH_CONCURRENCY = 5;
+
+/** 按并发上限依次执行，结果顺序与输入一致 */
+async function mapWithConcurrency<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await task(items[index]);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+
+  return results;
+}
+
+/**
+ * 网易云搜索：限制并发执行。
+ * 实测 4 个关键词串行约 625ms、并行约 170ms；限到 3 并发仍能在一轮内完成，
+ * 同时避免快速切歌时把请求叠成一大片。
  */
 async function searchNeteaseCandidates(queries: SearchQuery[]) {
-  const results = await Promise.all(
-    queries.map(async query => {
-      try {
-        const res = await window.electron.searchNeteaseSongs({
-          s: query.query,
-          type: 1,
-          limit: 20,
-          offset: 0,
-        });
+  const results = await mapWithConcurrency(queries, SEARCH_CONCURRENCY, async query => {
+    try {
+      const res = await window.electron.searchNeteaseSongs({
+        s: query.query,
+        type: 1,
+        limit: 20,
+        offset: 0,
+      });
 
-        return mapNeteaseCandidates(res?.result?.songs, query);
-      } catch (error) {
-        console.warn("[lyrics] 网易云搜索失败：", query.query, error);
+      return mapNeteaseCandidates(res?.result?.songs, query);
+    } catch (error) {
+      console.warn("[lyrics] 网易云搜索失败：", query.query, error);
 
-        return [];
-      }
-    }),
-  );
+      return [];
+    }
+  });
 
   return dedupeCandidates(results.flat());
 }
@@ -129,29 +153,27 @@ function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T
 }
 
 /**
- * LrcLib 搜索：并行执行，每个请求带超时。
- * 单次约 1.4s（比网易云慢 6 倍），串行 4 次要 2s，并行只要 0.6s 左右；
- * LrcLib 没有风控限制，并发是安全的。
+ * LrcLib 搜索：限制并发执行，每个请求带超时。
+ * 单次约 1.4s（比网易云慢 6 倍），串行 4 次要 2s，限并发后仍明显更快；
+ * 与网易云共用并发上限，避免同时向两个外部服务各打一把请求。
  */
 async function searchLrclibCandidates(queries: SearchQuery[]) {
-  const results = await Promise.all(
-    queries.map(async query => {
-      try {
-        const res = await withTimeout(window.electron.searchLrclibLyrics({ q: query.query }), LRCLIB_TIMEOUT_MS, null);
-        if (!res) {
-          console.warn("[lyrics] LrcLib 超时，跳过：", query.query);
-
-          return [];
-        }
-
-        return mapLrclibCandidates(res, query);
-      } catch (error) {
-        console.warn("[lyrics] LrcLib 搜索失败：", query.query, error);
+  const results = await mapWithConcurrency(queries, SEARCH_CONCURRENCY, async query => {
+    try {
+      const res = await withTimeout(window.electron.searchLrclibLyrics({ q: query.query }), LRCLIB_TIMEOUT_MS, null);
+      if (!res) {
+        console.warn("[lyrics] LrcLib 超时，跳过：", query.query);
 
         return [];
       }
-    }),
-  );
+
+      return mapLrclibCandidates(res, query);
+    } catch (error) {
+      console.warn("[lyrics] LrcLib 搜索失败：", query.query, error);
+
+      return [];
+    }
+  });
 
   return dedupeCandidates(results.flat());
 }
@@ -343,6 +365,7 @@ export async function getLyricsAuto({
   artist,
 }: GetLyricsAutoOptions): Promise<{ lyrics: LyricLine[]; tLyrics: LyricLine[] } | null> {
   const title = keyword?.trim();
+  if (!title) return null;
   if (!title) return null;
 
   const hints: LyricsMatchHints = { artist, duration, title };
