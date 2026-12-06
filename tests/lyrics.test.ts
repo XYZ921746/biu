@@ -211,14 +211,15 @@ describe("候选排序与时长选择", () => {
     expect(ordered[0].candidate.id).toBe(2);
   });
 
-  test("全部已知时长都相差过大时只保留无时长候选", () => {
+  test("全部已知时长都相差过大时，无时长候选优先，歌名一致的超限候选兜底", () => {
     const catalog = [
       candidate({ id: 1, name: "歌姬失格", duration: 500 }),
       candidate({ id: 2, name: "歌姬失格", duration: 100 }),
       candidate({ id: 3, name: "歌姬失格", duration: undefined }),
     ];
     const scored = rankCandidates(catalog, { duration: 301, title: "歌姬失格" });
-    expect(orderCandidates(scored, 301).map(item => item.candidate.id)).toEqual([3]);
+    // 歌名完全一致，时长对不上更可能是 B 站与平台记录差异，仍可兜底
+    expect(orderCandidates(scored, 301).map(item => item.candidate.id)).toEqual([3, 1, 2]);
   });
 
   test("无时长候选优先于时长差超过上限的候选", () => {
@@ -229,7 +230,30 @@ describe("候选排序与时长选择", () => {
     const scored = rankCandidates(catalog, { duration: 301, title: "歌姬失格" });
     const ordered = orderCandidates(scored, 301);
 
+    expect(ordered.map(item => item.candidate.id)).toEqual([1, 2]);
+  });
+
+  test("歌名完全一致但时长超限时仍可兜底", () => {
+    // B 站与平台记录的时长可能不同（如回る空うさぎ 176s vs 平台 175s、
+    // 或视频含前奏导致 200s+），歌名一致就不该因为时长放弃
+    const scored = rankCandidates(
+      [candidate({ id: 1, name: "回る空うさぎ - Arrange ver. -", artists: ["まふまふ"], duration: 175 })],
+      { artist: "まふまふ", duration: 260, title: "回る空うさぎ - Arrange ver. - ／まふまふ【歌ってみた】" },
+    );
+    const ordered = orderCandidates(scored, 260);
+
     expect(ordered.map(item => item.candidate.id)).toEqual([1]);
+  });
+
+  test("歌名勉强过线时不因时长兜底而放宽", () => {
+    // Happy 只有 0.843 相似度，时长差 94 秒，必须继续拒绝
+    const scored = rankCandidates([candidate({ id: 1, name: "Happy", duration: 75.6 })], {
+      artist: "ゆーり(Yuri)",
+      duration: 170,
+      title: "【官方MV】ゆーり(Yuri) - ウレシイ差分（HAPPY SABUN）",
+    });
+
+    expect(scored).toHaveLength(0);
   });
 
   test("LrcLib 缺少 id 时按歌名/歌手/时长去重，不误合并", () => {

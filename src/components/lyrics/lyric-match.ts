@@ -749,13 +749,21 @@ function compareBySelection(a: ScoredCandidate, b: ScoredCandidate) {
   );
 }
 
-/** 时长差上限：超过这个值的候选视为不同版本/不同歌曲，不参与选择 */
+/** 时长差上限：超过这个值的候选默认不参与选择 */
 const MAX_DURATION_DIFF = 15;
+
+/**
+ * 时长超限兜底要求的歌名相似度。
+ * 歌名几乎完全一致时（如 1.000），时长对不上通常意味着 B 站与平台记录的时长不同，
+ * 而不是选错了歌；此时放宽时长限制仍比没有歌词好。
+ * 歌名只是勉强过线（如 0.843）时不放宽，避免 Happy 那类误匹配。
+ */
+const STRICT_TITLE_SIMILARITY = 0.95;
 
 /**
  * 歌名相似度 Top5 -> 时长差排序。
  * 时长差在 2 秒内的候选视为同档优先；短歌容差 2 秒，长歌 10 秒。
- * 时长差超过 15 秒的候选直接排除，不再作为兜底候选。
+ * 时长差超过 15 秒的候选只在歌名几乎完全一致时才作为最后兜底。
  */
 export function orderCandidates(scored: ScoredCandidate[], targetDuration?: number) {
   const pool = scored.slice(0, 5);
@@ -767,8 +775,16 @@ export function orderCandidates(scored: ScoredCandidate[], targetDuration?: numb
 
   const tolerance = targetDuration >= 300 ? 10 : 2;
   const valid = withDuration.filter(item => (item.durationDiff as number) <= MAX_DURATION_DIFF);
-  // 带时长的候选全都不合格时，只剩「时长未知」的候选可试；未知不等于错误
-  if (!valid.length) return pool.filter(item => item.durationDiff === undefined);
+
+  if (!valid.length) {
+    const noDuration = pool.filter(item => item.durationDiff === undefined);
+    // 时长全部超限时：先试时长未知的候选，再退到歌名几乎完全一致的超限候选
+    const strictMatches = withDuration
+      .filter(item => item.nameSimilarity >= STRICT_TITLE_SIMILARITY)
+      .toSorted((a, b) => (a.durationDiff as number) - (b.durationDiff as number) || compareBySelection(a, b));
+
+    return [...noDuration, ...strictMatches];
+  }
 
   const withinTolerance = valid.filter(item => (item.durationDiff as number) <= tolerance);
   const durationPool = withinTolerance.length ? withinTolerance : valid;
